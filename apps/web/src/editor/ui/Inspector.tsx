@@ -1,5 +1,6 @@
 import { Bold, ClipboardPaste, Copy, Eraser, FlipHorizontal2, FlipVertical2, Italic, PenTool, Pencil, Pipette, RotateCcw, RotateCw, TextAlignCenter, TextAlignEnd, TextAlignStart, Trash2, Underline } from 'lucide-react'
 import { useState, type ReactNode } from 'react'
+import { ChangeVoice } from './ChangeVoice'
 import { keyframeIndexNear, propValue } from '../model/keyframes'
 import {
   ANIMATIONS,
@@ -707,6 +708,7 @@ function AudioSection({ clip }: { clip: MediaClip }) {
           </Button>
         </div>
       </Section>
+      <ChangeVoice key={clip.id} clip={clip} />
       <Section title="Beats">
         <p className="text-[11px] text-zinc-500">{clip.beats.length ? `${clip.beats.length} beat markers — clips snap to them while dragging.` : 'Mark beats to cut and snap edits to the music.'}</p>
         <div className="flex gap-1">

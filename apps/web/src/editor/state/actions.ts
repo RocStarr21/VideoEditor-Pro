@@ -1489,3 +1489,101 @@ export function adjacentClips(id: string) {
   const c = getClip(p, id)
   return c ? { prev: prevAdjacent(p, c), next: nextAdjacent(p, c) } : { prev: undefined, next: undefined }
 }
+
+// ── Change voice ────────────────────────────────────────────────────────────
+
+/** What a clip says, and where the talking starts and ends, in seconds from the clip's own start. */
+export interface ClipScript {
+  text: string
+  start: number
+  end: number
+}
+
+export interface ChangeVoiceOptions {
+  script: ClipScript
+  engine: string
+  voice: string
+  /** Short name for the new audio file and the message, e.g. "Michael". */
+  voiceLabel: string
+  /** The engine takes a speed, so it can be asked for a take that fills the time. */
+  canPace: boolean
+  /** Fill the same time as the original speech. */
+  fit: boolean
+}
+
+/** Listens to one clip with the on-device Whisper model: its words, and the span they cover. */
+export async function transcribeClipSpeech(clipId: string, model: WhisperModel = 'base'): Promise<ClipScript | null> {
+  const clip = getClip(st().project, clipId)
+  if (!clip || !isMediaClip(clip) || clip.type === 'image') return null
+  const blob = await loadBlob(clip.assetId)
+  if (!blob) {
+    toast.error('The media for this clip is missing')
+    return null
+  }
+  return withBusy('Listening to the clip…', async (progress, signal) => {
+    const { transcribe, decodeToMono16k } = await import('../engine/transcribe')
+    progress(0.05, 'Preparing audio…')
+    const mono = await decodeToMono16k(blob, { start: clip.sourceIn, end: clip.sourceIn + clip.duration * clip.speed })
+    const result = await transcribe(mono, {
+      model,
+      signal,
+      onProgress: (p) => {
+        const base = p.stage === 'download' ? 0.1 : p.stage === 'load' ? 0.4 : 0.45
+        const span = p.stage === 'download' ? 0.3 : p.stage === 'load' ? 0.05 : 0.55
+        progress(base + p.progress * span, p.message)
+      },
+    })
+    const words = result.words.filter((w) => w.text.trim())
+    if (!words.length) return { text: '', start: 0, end: clip.duration }
+    const text = words
+      .map((w) => w.text.trim())
+      .join(' ')
+      .replace(/\s+([,.!?;:])/g, '$1')
+    // Word times are source seconds from the clip's in-point; on the timeline they scale with its speed.
+    return { text, start: Math.max(0, words[0].start / clip.speed), end: Math.min(clip.duration, words[words.length - 1].end / clip.speed) }
+  })
+}
+
+/**
+ * Speaks the clip's script in another voice and puts that take where the talking was,
+ * paced to fill the same time. The original is muted, not removed, so it can be brought back.
+ */
+export async function replaceClipVoice(clipId: string, o: ChangeVoiceOptions): Promise<string | null> {
+  const clip = getClip(st().project, clipId)
+  if (!clip || !isMediaClip(clip) || clip.type === 'image') return null
+  const text = o.script.text.trim()
+  if (!text) {
+    toast.message('There is no script to speak yet')
+    return null
+  }
+  const span = Math.max(0.5, o.script.end - o.script.start)
+  const { speakText, paceToFit, clampPace } = await import('../engine/voice')
+  const take = await withBusy('Recording the new voice…', async (progress, signal) => {
+    progress(null, 'Recording the new voice…')
+    let t = await speakText({ engine: o.engine, voice: o.voice, text }, signal)
+    // An engine that takes a speed is asked again at the pace that fills the original time:
+    // a second, natural take rather than a stretched one.
+    const pace = o.fit && o.canPace ? paceToFit(t.seconds, span) : 1
+    if (pace !== 1) {
+      progress(null, 'Matching the original pace…')
+      t = await speakText({ engine: o.engine, voice: o.voice, text, speed: clampPace(pace, 0.7, 1.3) }, signal)
+    }
+    return t
+  })
+  if (!take) return null
+  const source = st().assets[clip.assetId]
+  const base = (source?.name ?? 'clip').replace(/\.[^.]+$/, '')
+  const [asset] = await importFiles([new File([take.blob], `${base} (${o.voiceLabel}).wav`, { type: 'audio/wav' })])
+  if (!asset) return null
+  const id = addAssetToTimeline(asset.id, clip.start + o.script.start)
+  if (!id) return null
+  if (o.fit) {
+    // What a second take did not close (or an engine with no speed) is finished with a
+    // small speed change, kept within what still sounds natural.
+    const rest = paceToFit(asset.duration || take.seconds, span)
+    if (rest !== 1) setSpeed(id, clampPace(rest, 0.8, 1.25))
+  }
+  updateClipById<MediaClip>(clip.id, (c) => ({ ...c, muted: true }))
+  toast.success(`Voice changed to ${o.voiceLabel}. The original audio is muted, not removed.`)
+  return id
+}

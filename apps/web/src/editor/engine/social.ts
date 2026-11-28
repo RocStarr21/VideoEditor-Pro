@@ -4,9 +4,9 @@
  * accounts (several per platform) are connected and kept there, so the editor
  * never sees a password or token.
  */
-import type { PostRequest, PostResult, SocialAccount, SocialStatus } from '../../../server/library/social'
+import type { AccountGroup, PostRequest, PostResult, SocialAccount, SocialStatus } from '../../../server/library/social'
 
-export type { PostRequest, PostResult, SocialAccount, SocialStatus }
+export type { AccountGroup, PostRequest, PostResult, SocialAccount, SocialStatus }
 
 const BASE = '/library/social'
 
@@ -35,6 +35,23 @@ export async function getSocialStatus(): Promise<SocialStatus> {
   if (!r.ok || !data) throw new Error(data?.error ?? `${r.status} ${r.statusText}`)
   return data
 }
+
+async function groupsCall<T>(init?: RequestInit, query = ''): Promise<T> {
+  let r: Response
+  try {
+    r = await fetch(`${BASE}/groups${query}`, { ...init, headers: { Accept: 'application/json', ...(init?.body ? { 'Content-Type': 'application/json' } : {}) } })
+  } catch {
+    throw new Error('The library server is not reachable.')
+  }
+  const data = (await r.json().catch(() => null)) as (T & { error?: string }) | null
+  if (!r.ok || data === null) throw new Error(data?.error ?? `${r.status} ${r.statusText}`)
+  return data
+}
+
+/** Saved account groups: named sets of accounts, shared with the Social Planner CLI. */
+export const getSocialGroups = () => groupsCall<AccountGroup[]>()
+export const saveSocialGroup = (name: string, accountIds: string[]) => groupsCall<AccountGroup>({ method: 'POST', body: JSON.stringify({ name, accountIds }) })
+export const deleteSocialGroup = (name: string) => groupsCall<{ ok: boolean }>({ method: 'DELETE' }, `?name=${encodeURIComponent(name)}`)
 
 /** Sends the exported file to the Social Planner's upload folder, with progress. */
 export function uploadForPost(blob: Blob, ext: string, onProgress?: (fraction: number) => void): Promise<{ id: string; bytes: number }> {

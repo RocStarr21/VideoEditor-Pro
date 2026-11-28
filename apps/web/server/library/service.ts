@@ -92,12 +92,26 @@ function absolutePath(cmd: string): string | null {
   return first && path.isAbsolute(first) ? first : null
 }
 
+/**
+ * Every Python the launcher knows about. yt-dlp is installed per interpreter, so after a
+ * Python upgrade it is still there under the old version while the new default lacks it.
+ */
+function pythonInterpreters(): string[] {
+  const out = runs(['py'], ['-0p'])
+  if (!out) return []
+  return out
+    .split(/\r?\n/)
+    .map((l) => /([A-Za-z]:\\.*python[\w.]*\.exe)\s*$/i.exec(l.trim())?.[1])
+    .filter((p): p is string => !!p)
+}
+
 function resolveTools(): Tools {
   const ytCandidates: string[][] = []
   if (process.env.VIDEOEDITOR_PRO_YTDLP) ytCandidates.push(process.env.VIDEOEDITOR_PRO_YTDLP.split(/\s+/))
   ytCandidates.push(['yt-dlp'])
   if (winGetLinks) ytCandidates.push([path.join(winGetLinks, 'yt-dlp.exe')])
   ytCandidates.push(['python', '-m', 'yt_dlp'], ['python3', '-m', 'yt_dlp'], ['py', '-3', '-m', 'yt_dlp'])
+  for (const exe of pythonInterpreters()) ytCandidates.push([exe, '-m', 'yt_dlp'])
   let ytdlp: Tools['ytdlp'] = null
   for (const command of ytCandidates) {
     const out = runs(command, ['--version'])
@@ -145,6 +159,7 @@ export class Library {
   private processes = new Map<string, ChildProcess>()
   private running: LibraryJob | null = null
   private tools: Tools | null = null
+  private toolsAt = 0
   private ready: Promise<void> | null = null
 
   constructor(root: string) {
@@ -201,7 +216,13 @@ export class Library {
   }
 
   getTools(refresh = false): Tools {
-    if (!this.tools || refresh) this.tools = resolveTools()
+    // A missing tool is looked for again (at most every 15 s): it may have been installed
+    // since, and one failed check must not leave the editor saying "not installed" until a restart.
+    const retry = !!this.tools && (!this.tools.ytdlp || !this.tools.ffmpeg) && Date.now() - this.toolsAt > 15_000
+    if (!this.tools || refresh || retry) {
+      this.tools = resolveTools()
+      this.toolsAt = Date.now()
+    }
     return this.tools
   }
 

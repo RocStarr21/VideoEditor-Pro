@@ -4,7 +4,20 @@ import { CANVAS_RATIOS } from '../model/defaults'
 import { clipEnd, projectDuration } from '../model/timeline'
 import type { ExportFormat, ExportQuality, ExportResult, ExportSettings } from '../engine/export'
 import type { ProjectSummary } from '../engine/persistence'
-import { PLATFORM_LABELS, PLATFORM_ORDER, getSocialStatus, postVideo, uploadForPost, type PostRequest, type PostResult, type SocialStatus } from '../engine/social'
+import {
+  PLATFORM_LABELS,
+  PLATFORM_ORDER,
+  deleteSocialGroup,
+  getSocialGroups,
+  getSocialStatus,
+  postVideo,
+  saveSocialGroup,
+  uploadForPost,
+  type AccountGroup,
+  type PostRequest,
+  type PostResult,
+  type SocialStatus,
+} from '../engine/social'
 import { deleteProjectById, duplicateProject, loadBlob, loadLut, newProject, openProject, renameProject, selectedClips } from '../state/actions'
 import { ACTIONS, comboFromEvent, isModifierOnly, loadBindings, prettyCombo, rebind, resetBindings, type Bindings } from '../state/keybindings'
 import { getEditorStore, useEditor } from '../state/store'
@@ -84,20 +97,28 @@ function SavedBadge({ updatedAt }: { updatedAt: number }) {
 
 function Modal({ title, onClose, children, width = 'max-w-lg' }: { title: string; onClose: () => void; children: ReactNode; width?: string }) {
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && onClose()
+    // Escape closes the dialog, except while typing: there it would throw away what was typed
+    // (and, in Export, the finished video), so a field just lets go of the keyboard instead.
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return
+      const el = e.target as HTMLElement | null
+      if (el && /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName)) el.blur()
+      else onClose()
+    }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
   }, [onClose])
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm" onPointerDown={(e) => e.target === e.currentTarget && onClose()}>
-      <div role="dialog" aria-modal="true" aria-label={title} className={cx('w-full overflow-hidden rounded-xl border border-white/10 bg-[#171a21] text-zinc-100 shadow-2xl', width)} onKeyDown={(e) => e.stopPropagation()}>
-        <div className="flex items-center justify-between border-b border-white/[0.06] px-4 py-3">
-          <h2 className="text-sm font-semibold">{title}</h2>
+      <div role="dialog" aria-modal="true" aria-label={title} className={cx('flex max-h-full w-full flex-col overflow-hidden rounded-xl border border-white/10 bg-[#171a21] text-zinc-100 shadow-2xl', width)} onKeyDown={(e) => e.stopPropagation()}>
+        <div className="flex shrink-0 items-center justify-between border-b border-white/[0.06] px-4 py-3">
+          <h2 className="font-sans text-sm font-semibold">{title}</h2>
           <button type="button" aria-label="Close" onClick={onClose} className="rounded p-1 text-zinc-400 hover:bg-white/10 hover:text-white">
             <X size={16} />
           </button>
         </div>
-        {children}
+        {/* Taller than the window (Export with the post panel open): the body scrolls, the title stays. */}
+        <div className="min-h-0 flex-1 overflow-y-auto">{children}</div>
       </div>
     </div>
   )
@@ -133,16 +154,54 @@ const GIF_SIZES = [
 type PostType = NonNullable<PostRequest['type']>
 
 /**
+ * The last good account list, saved groups and ticked accounts, kept on this
+ * computer so the panel fills in at once and still shows them when the Social
+ * Planner is slow or off. A live answer always replaces it.
+ */
+const SOCIAL_CACHE = 've-social-accounts-v1'
+interface SocialCache {
+  status?: SocialStatus
+  groups?: AccountGroup[]
+  selected?: string[]
+}
+function readSocialCache(): SocialCache | null {
+  try {
+    const raw = localStorage.getItem(SOCIAL_CACHE)
+    return raw ? (JSON.parse(raw) as SocialCache) : null
+  } catch {
+    return null
+  }
+}
+function writeSocialCache(patch: SocialCache) {
+  try {
+    localStorage.setItem(SOCIAL_CACHE, JSON.stringify({ ...(readSocialCache() ?? {}), ...patch }))
+  } catch {
+    /* storage is off (private window): the panel just loads live each time */
+  }
+}
+
+const FIELD_LABEL = 'text-[10px] font-semibold uppercase tracking-[0.12em] text-zinc-500'
+
+/** Caption lengths worth a warning. Nothing is blocked: the network has the final say. */
+const CAPTION_LIMITS: Record<string, number> = { twitter: 280, threads: 500, instagram: 2200, tiktok: 2200, linkedin: 3000, youtube: 5000 }
+
+/** `datetime-local` wants local time without a zone. */
+const toLocalInput = (d: Date) => new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 16)
+
+/**
  * Post the export to connected social accounts. The Social Planner on this PC
  * publishes through RocStarr Connect, where the accounts (several per platform)
  * are signed in once and kept, so the editor never handles a password. Preview
- * (a dry run) comes first; the real post needs an explicit confirm.
+ * (a dry run) comes first; the real post needs a second, explicit confirm.
  */
 function PostPanel({ result }: { result: ExportResult }) {
+  const cached = useMemo(readSocialCache, [])
   const [open, setOpen] = useState(false)
-  const [status, setStatus] = useState<SocialStatus | null | undefined>(undefined)
+  const [status, setStatus] = useState<SocialStatus | null | undefined>(cached?.status)
+  const [saved, setSaved] = useState<AccountGroup[]>(cached?.groups ?? [])
+  const [stale, setStale] = useState<string | null>(null)
   const [loadError, setLoadError] = useState<string | null>(null)
-  const [selected, setSelected] = useState<string[]>([])
+  const [selected, setSelected] = useState<string[]>(cached?.selected ?? [])
   const [caption, setCaption] = useState('')
   const [type, setType] = useState<PostType>('post')
   const [when, setWhen] = useState<'now' | 'later'>('now')
@@ -152,48 +211,125 @@ function PostPanel({ result }: { result: ExportResult }) {
   const [plan, setPlan] = useState<{ key: string; result: PostResult } | null>(null)
   const [outcome, setOutcome] = useState<PostResult | null>(null)
   const [error, setError] = useState<string | null>(null)
+  // Steps done in place rather than in browser pop-ups: naming a group, deleting one, confirming a post.
+  const [naming, setNaming] = useState<string | null>(null)
+  const [deleting, setDeleting] = useState<string | null>(null)
+  const [confirmPost, setConfirmPost] = useState(false)
+  const asked = useRef(false)
+  const panel = useRef<HTMLDivElement>(null)
+  const confirmBar = useRef<HTMLDivElement>(null)
 
   const load = () => {
-    setStatus(undefined)
+    if (!status) setStatus(undefined)
     setLoadError(null)
-    getSocialStatus()
-      .then(setStatus)
+    Promise.all([getSocialStatus(), getSocialGroups().catch(() => [] as AccountGroup[])])
+      .then(([s, g]) => {
+        setStatus(s)
+        setSaved(g)
+        setStale(null)
+        writeSocialCache({ status: s, groups: g })
+      })
       .catch((err: Error) => {
-        setStatus(null)
-        setLoadError(err.message)
+        // With a saved copy on screen, keep it and say it is not live; otherwise show the error.
+        if (status) setStale(err.message)
+        else {
+          setStatus(null)
+          setLoadError(err.message)
+        }
       })
   }
   useEffect(() => {
-    if (open && status === undefined && !loadError) load()
-  }, [open, status, loadError])
+    if (!open || asked.current) return
+    asked.current = true
+    load()
+  }, [open])
   useEffect(() => {
     setUpload(null)
     setPlan(null)
     setOutcome(null)
   }, [result])
 
-  const groups = useMemo(() => {
-    const accounts = status?.accounts ?? []
-    const platforms = [...new Set(accounts.map((a) => a.platform))].sort((a, b) => {
+  const accounts = status?.accounts ?? []
+  // Accounts that can take a video right now; a saved selection never keeps one that cannot.
+  const usable = useMemo(() => new Set((status?.accounts ?? []).filter((a) => a.platform !== 'google' && !a.expired).map((a) => a.id)), [status])
+  useEffect(() => {
+    if (status) setSelected((s) => (s.every((id) => usable.has(id)) ? s : s.filter((id) => usable.has(id))))
+  }, [status, usable])
+  useEffect(() => writeSocialCache({ selected }), [selected])
+
+  const platforms = useMemo(() => {
+    const list = status?.accounts ?? []
+    const names = [...new Set(list.map((a) => a.platform))].sort((a, b) => {
       const ia = PLATFORM_ORDER.indexOf(a)
       const ib = PLATFORM_ORDER.indexOf(b)
       return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib) || a.localeCompare(b)
     })
-    return platforms.map((p) => ({ platform: p, label: PLATFORM_LABELS[p] ?? p, accounts: accounts.filter((a) => a.platform === p) }))
+    return names.map((p) => ({ platform: p, label: PLATFORM_LABELS[p] ?? p, accounts: list.filter((a) => a.platform === p) }))
   }, [status])
 
+  const platformOf = (id: string) => accounts.find((a) => a.id === id)?.platform ?? ''
+  const label = (p: string) => PLATFORM_LABELS[p] ?? p
+  const expiredCount = accounts.filter((a) => a.expired).length
   const ext = result.filename.split('.').pop() ?? 'mp4'
-  const scheduleIso = when === 'later' && runAt ? new Date(runAt).toISOString() : undefined
+  const inPast = when === 'later' && !!runAt && new Date(runAt).getTime() < Date.now()
+  const scheduleIso = when === 'later' && runAt && !inPast ? new Date(runAt).toISOString() : undefined
   const settingsKey = JSON.stringify([selected, caption.trim(), type, scheduleIso ?? 'now'])
-  const canPreview = selected.length > 0 && caption.trim().length > 0 && !stage && (when === 'now' || !!runAt)
+  const canPreview = selected.length > 0 && caption.trim().length > 0 && !stage && (when === 'now' || !!scheduleIso)
   const planned = plan?.key === settingsKey && plan.result.ok ? plan.result : null
-  const needsType = selected.some((id) => /instagram|facebook/.test(status?.accounts.find((a) => a.id === id)?.platform ?? ''))
+  const plannedCount = planned ? planned.results.reduce((n, g) => n + (g.accounts?.length ?? g.platforms.length), 0) : 0
+  const needsType = selected.some((id) => /instagram|facebook/.test(platformOf(id)))
+  const overLimit = [...new Set(selected.map(platformOf))].filter((p) => CAPTION_LIMITS[p] && caption.length > CAPTION_LIMITS[p])
+  const whenText = scheduleIso ? `Schedule for ${new Date(scheduleIso).toLocaleString()}` : 'Publish now'
+  // Any change to what would be sent takes back a half-given confirmation.
+  useEffect(() => setConfirmPost(false), [settingsKey])
+  // In a short window the panel opens below the fold, and the confirm bar is its last line: bring each into view.
+  // Checking, unavailable or ready: each shows different content, so each is scrolled to.
+  const phase = status === undefined ? 'checking' : status === null ? 'unavailable' : 'ready'
+  // After the frame that lays the new content out; an animated scroll was cut short by it.
+  useEffect(() => {
+    if (!open) return
+    const id = requestAnimationFrame(() => panel.current?.scrollIntoView({ block: 'start' }))
+    return () => cancelAnimationFrame(id)
+  }, [open, phase])
+  useEffect(() => {
+    if (!confirmPost) return
+    const id = requestAnimationFrame(() => confirmBar.current?.scrollIntoView({ block: 'nearest' }))
+    return () => cancelAnimationFrame(id)
+  }, [confirmPost])
+
+  const refreshGroups = async () => {
+    const g = await getSocialGroups()
+    setSaved(g)
+    writeSocialCache({ groups: g })
+  }
+  const saveGroup = async () => {
+    const name = (naming ?? '').trim()
+    if (!name) return
+    setError(null)
+    try {
+      await saveSocialGroup(name, selected)
+      await refreshGroups()
+      setNaming(null)
+    } catch (err) {
+      setError((err as Error).message)
+    }
+  }
+  const removeGroup = async (name: string) => {
+    setDeleting(null)
+    setError(null)
+    try {
+      await deleteSocialGroup(name)
+      await refreshGroups()
+    } catch (err) {
+      setError((err as Error).message)
+    }
+  }
 
   const ensureUpload = async () => {
     if (upload && upload.blob === result.blob) return upload.id
-    const label = 'Sending the video to the Social Planner…'
-    setStage({ label, p: 0 })
-    const u = await uploadForPost(result.blob, ext, (p) => setStage({ label, p }))
+    const text = 'Sending the video to the Social Planner…'
+    setStage({ label: text, p: 0 })
+    const u = await uploadForPost(result.blob, ext, (p) => setStage({ label: text, p }))
     setUpload({ id: u.id, blob: result.blob })
     return u.id
   }
@@ -217,9 +353,7 @@ function PostPanel({ result }: { result: ExportResult }) {
 
   const send = async () => {
     if (!planned) return
-    const n = selected.length
-    const whenText = scheduleIso ? `schedule it for ${new Date(scheduleIso).toLocaleString()}` : 'publish it now'
-    if (!window.confirm(`Post "${result.filename}" to ${n} account${n > 1 ? 's' : ''} and ${whenText}?`)) return
+    setConfirmPost(false)
     setError(null)
     try {
       const file = await ensureUpload()
@@ -236,20 +370,24 @@ function PostPanel({ result }: { result: ExportResult }) {
   }
 
   const toggle = (id: string) => setSelected((s) => (s.includes(id) ? s.filter((x) => x !== id) : [...s, id]))
-  const groupLine = (g: PostResult['results'][number]) => (g.accounts?.length ? g.accounts.map((n, i) => `${PLATFORM_LABELS[g.platforms[i] ?? ''] ?? g.platforms[i]} · ${n}`).join(', ') : g.platforms.join(', '))
+  const groupLine = (g: PostResult['results'][number]) => (g.accounts?.length ? g.accounts.map((n, i) => `${label(g.platforms[i] ?? '')} · ${n}`).join(', ') : g.platforms.map(label).join(', '))
+  const typeName = (t?: string) => (t === 'reel' ? 'Reel' : t === 'story' ? 'Story' : 'Post')
+  const input = 'rounded-md border border-white/10 bg-black/30 px-2 py-1 text-xs text-white outline-none placeholder:text-zinc-600 focus:border-blue-500'
 
   return (
-    <div className="mt-3 border-t border-emerald-500/20 pt-2">
-      <button type="button" onClick={() => setOpen((v) => !v)} className="inline-flex items-center gap-1.5 text-xs font-semibold text-zinc-100 hover:text-white">
+    <div ref={panel} className="mt-3 scroll-mt-2 border-t border-emerald-500/20 pt-2" data-testid="post-panel">
+      <button type="button" data-testid="post-toggle" aria-expanded={open} onClick={() => setOpen((v) => !v)} className="inline-flex items-center gap-1.5 rounded text-xs font-semibold text-zinc-100 hover:text-white">
         <Share2 size={13} className="text-emerald-300" /> Post to social
-        <span className="text-[10px] font-normal text-zinc-500">{open ? '▾' : '▸'}</span>
+        <span className={cx('inline-block text-[10px] font-normal text-zinc-500 transition-transform', open && 'rotate-90')}>▸</span>
       </button>
       {open && (
         <div className="mt-2 space-y-3">
           {status === undefined ? (
-            <p className="text-[11px] text-zinc-500">Checking the Social Planner…</p>
+            <p className="flex items-center gap-1.5 text-[11px] text-zinc-500">
+              <LoaderCircle size={12} className="animate-spin" /> Checking the Social Planner…
+            </p>
           ) : status === null ? (
-            <div className="space-y-1">
+            <div className="space-y-1.5" data-testid="post-unavailable">
               <p className="text-[11px] text-red-300">{loadError}</p>
               <p className="text-[11px] leading-5 text-zinc-400">Start the Social Planner (it normally runs on its own as “RocStarr Social Command Center”), then try again.</p>
               <Button variant="outline" onClick={load}>
@@ -259,47 +397,170 @@ function PostPanel({ result }: { result: ExportResult }) {
           ) : (
             <>
               {!status.status.ok && <p className="text-[11px] leading-5 text-amber-300">{status.status.error ?? 'RocStarr Connect is not ready to publish.'}</p>}
-              {groups.length === 0 ? (
-                <p className="text-[11px] leading-5 text-zinc-400">No accounts are connected yet.</p>
-              ) : (
-                <div className="space-y-2">
-                  {groups.map((g) => (
-                    <div key={g.platform}>
-                      <p className="mb-1 text-[10px] font-semibold uppercase tracking-[0.12em] text-zinc-500">{g.label}</p>
-                      <div className="flex flex-wrap gap-1.5">
-                        {g.accounts.map((a) => {
-                          const noVideo = a.platform === 'google'
-                          const off = noVideo || !!a.expired
-                          const on = selected.includes(a.id)
-                          return (
-                            <label
-                              key={a.id}
-                              title={noVideo ? 'Google Business Profile posts do not take video' : a.expired ? 'Sign-in expired. Reconnect it in RocStarr Connect, then press Refresh.' : a.name}
-                              className={cx(
-                                'inline-flex cursor-pointer items-center gap-1.5 rounded-md border px-2 py-1 text-xs',
-                                off ? 'cursor-not-allowed border-white/5 text-zinc-600' : on ? 'border-blue-400 bg-blue-500/15 text-white' : 'border-white/10 text-zinc-300 hover:bg-white/5',
-                              )}
-                            >
-                              <input type="checkbox" className="accent-blue-500" checked={on && !off} disabled={off || !!stage} onChange={() => toggle(a.id)} />
-                              {a.name}
-                              {a.expired && <span className="rounded bg-amber-500/15 px-1 text-[9px] font-semibold uppercase text-amber-300">Reconnect</span>}
-                            </label>
-                          )
-                        })}
-                      </div>
-                    </div>
-                  ))}
-                </div>
+              {stale && (
+                <p className="rounded-md border border-amber-400/30 bg-amber-500/10 px-2 py-1.5 text-[11px] leading-5 text-amber-200" data-testid="post-stale">
+                  Showing the accounts saved on this computer; the live list did not load ({stale}).
+                </p>
               )}
-              <textarea
-                value={caption}
-                onChange={(e) => setCaption(e.target.value)}
-                onKeyDown={(e) => e.stopPropagation()}
-                placeholder="Caption — what this video is about, hashtags…"
-                rows={3}
-                disabled={!!stage}
-                className="w-full resize-y rounded-md border border-white/10 bg-black/30 px-2 py-1.5 text-xs text-white outline-none placeholder:text-zinc-600 focus:border-blue-500"
-              />
+              {accounts.length === 0 ? (
+                <p className="text-[11px] leading-5 text-zinc-400">No accounts are connected yet. Sign in to them once in RocStarr Connect (Marketing → Social Planner → Settings → Add account), then press Refresh below.</p>
+              ) : (
+                <>
+                  <div data-testid="post-groups">
+                    <p className={cx(FIELD_LABEL, 'mb-1')}>Saved groups</p>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {saved.length === 0 && naming === null && <span className="text-[11px] text-zinc-500">None yet. Tick accounts, then save them as a group.</span>}
+                      {saved.map((g) => {
+                        const ids = g.accountIds.filter((id) => usable.has(id))
+                        const on = ids.length > 0 && ids.length === selected.length && ids.every((id) => selected.includes(id))
+                        const members = g.accounts.map((a) => `${label(a.platform)} · ${a.name}`).join('\n')
+                        if (deleting === g.name) {
+                          return (
+                            <span key={g.name} className="inline-flex items-center gap-1 rounded-md border border-red-500/40 bg-red-500/10 px-2 py-1 text-xs text-red-100">
+                              Delete “{g.name}”?
+                              <button type="button" data-testid="post-group-delete-yes" onClick={() => void removeGroup(g.name)} className="rounded bg-red-500/30 px-1.5 font-semibold text-red-50 hover:bg-red-500/50">
+                                Yes
+                              </button>
+                              <button type="button" onClick={() => setDeleting(null)} className="rounded px-1.5 text-zinc-200 hover:bg-white/10">
+                                No
+                              </button>
+                            </span>
+                          )
+                        }
+                        return (
+                          <span key={g.name} className={cx('inline-flex items-center rounded-md border text-xs', on ? 'border-emerald-400 bg-emerald-500/15 text-white' : 'border-white/10 text-zinc-300')}>
+                            <button
+                              type="button"
+                              data-testid="post-group"
+                              data-name={g.name}
+                              aria-pressed={on}
+                              disabled={!!stage || !ids.length}
+                              title={ids.length < g.accountIds.length ? `${members}\n(${g.accountIds.length - ids.length} cannot post right now)` : members}
+                              onClick={() => setSelected(on ? [] : ids)}
+                              className="rounded-l-md px-2 py-1 hover:bg-white/5 disabled:cursor-not-allowed disabled:opacity-50"
+                            >
+                              {g.name} <span className="text-zinc-500">{ids.length < g.accountIds.length ? `${ids.length}/${g.accountIds.length}` : ids.length}</span>
+                            </button>
+                            <button
+                              type="button"
+                              data-testid="post-group-delete"
+                              title={`Delete the group "${g.name}"`}
+                              aria-label={`Delete the group ${g.name}`}
+                              disabled={!!stage}
+                              onClick={() => setDeleting(g.name)}
+                              className="rounded-r-md border-l border-white/10 px-1.5 py-1 text-zinc-500 hover:bg-white/5 hover:text-red-300"
+                            >
+                              <X size={11} />
+                            </button>
+                          </span>
+                        )
+                      })}
+                      {naming === null ? (
+                        <span data-testid="post-group-save" className="inline-flex">
+                          <Button variant="outline" onClick={() => setNaming('')} disabled={!selected.length || !!stage} title={selected.length ? 'Save the ticked accounts as a named group you can pick in one click' : 'Tick at least one account first'}>
+                            <Plus size={12} /> Save ticked as group
+                          </Button>
+                        </span>
+                      ) : (
+                        <span className="inline-flex flex-wrap items-center gap-1">
+                          <input
+                            autoFocus
+                            data-testid="post-group-name"
+                            value={naming}
+                            maxLength={40}
+                            onChange={(e) => setNaming(e.target.value)}
+                            onKeyDown={(e) => {
+                              e.stopPropagation()
+                              if (e.key === 'Enter') void saveGroup()
+                              if (e.key === 'Escape') setNaming(null)
+                            }}
+                            placeholder="Group name"
+                            aria-label="Group name"
+                            className={cx(input, 'w-40')}
+                          />
+                          <span data-testid="post-group-name-save" className="inline-flex">
+                            <Button variant="primary" onClick={() => void saveGroup()} disabled={!naming.trim()}>
+                              {saved.some((g) => g.name.toLowerCase() === naming.trim().toLowerCase()) ? 'Replace' : 'Save'}
+                            </Button>
+                          </span>
+                          <Button variant="ghost" onClick={() => setNaming(null)}>
+                            Cancel
+                          </Button>
+                        </span>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="space-y-1.5" data-testid="post-accounts">
+                    <div className="flex items-center justify-between gap-2">
+                      <p className={FIELD_LABEL}>
+                        Accounts{' '}
+                        <span className="font-normal normal-case tracking-normal" data-testid="post-count">
+                          · {selected.length} of {usable.size} ticked{expiredCount ? ` · ${expiredCount} need${expiredCount === 1 ? 's' : ''} reconnecting` : ''}
+                        </span>
+                      </p>
+                      <span className="flex shrink-0 gap-2 text-[10px]">
+                        <button type="button" data-testid="post-select-all" className="text-blue-300 hover:underline disabled:text-zinc-600 disabled:no-underline" disabled={!!stage || selected.length === usable.size} onClick={() => setSelected([...usable])}>
+                          All
+                        </button>
+                        <button type="button" data-testid="post-select-none" className="text-blue-300 hover:underline disabled:text-zinc-600 disabled:no-underline" disabled={!!stage || !selected.length} onClick={() => setSelected([])}>
+                          None
+                        </button>
+                      </span>
+                    </div>
+                    {platforms.map((g) => (
+                      <div key={g.platform} className="grid grid-cols-[5.5rem_1fr] items-start gap-2">
+                        <p className="pt-1 text-[11px] text-zinc-400">{g.label}</p>
+                        <div className="flex flex-wrap gap-1.5">
+                          {g.accounts.map((a) => {
+                            const noVideo = a.platform === 'google'
+                            const off = noVideo || !!a.expired
+                            const on = selected.includes(a.id) && !off
+                            return (
+                              <label
+                                key={a.id}
+                                data-testid="post-account"
+                                data-platform={a.platform}
+                                title={noVideo ? 'Google Business Profile posts do not take video' : a.expired ? 'Sign-in expired. Reconnect it in RocStarr Connect, then press Refresh.' : a.name}
+                                className={cx(
+                                  'inline-flex items-center gap-1.5 rounded-md border px-2 py-1 text-xs',
+                                  off ? 'cursor-not-allowed border-white/5 text-zinc-500' : on ? 'cursor-pointer border-blue-400 bg-blue-500/15 text-white' : 'cursor-pointer border-white/10 text-zinc-300 hover:bg-white/5',
+                                )}
+                              >
+                                <input type="checkbox" className="accent-blue-500" checked={on} disabled={off || !!stage} onChange={() => toggle(a.id)} />
+                                {a.name}
+                                {a.expired && <span className="rounded bg-amber-500/15 px-1 text-[9px] font-semibold uppercase text-amber-300">Reconnect</span>}
+                                {noVideo && <span className="rounded bg-white/5 px-1 text-[9px] font-semibold uppercase text-zinc-500">No video</span>}
+                              </label>
+                            )
+                          })}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </>
+              )}
+
+              <div>
+                <textarea
+                  data-testid="post-caption"
+                  aria-label="Caption"
+                  value={caption}
+                  onChange={(e) => setCaption(e.target.value)}
+                  onKeyDown={(e) => e.stopPropagation()}
+                  placeholder="Caption — what this video is about, hashtags…"
+                  rows={3}
+                  disabled={!!stage}
+                  className={cx(input, 'w-full resize-y py-1.5')}
+                />
+                <div className="mt-0.5 flex justify-between gap-2 text-[10px] text-zinc-500">
+                  <span className={overLimit.length ? 'text-amber-300' : undefined} data-testid="post-caption-hint">
+                    {overLimit.length ? `Longer than ${overLimit.map((p) => `${label(p)} allows (${CAPTION_LIMITS[p].toLocaleString()})`).join(', ')}` : 'The same caption goes to every ticked account.'}
+                  </span>
+                  <span className="shrink-0">{caption.length.toLocaleString()} characters</span>
+                </div>
+              </div>
+
               {needsType && (
                 <Row label="Post as" hint="Instagram and Facebook: Post, Reel or Story">
                   <Segmented
@@ -324,18 +585,31 @@ function PostPanel({ result }: { result: ExportResult }) {
                   ]}
                   onChange={setWhen}
                 />
-                {when === 'later' && (
+              </Row>
+              {/* On its own line, under the switch: beside it the switch wrapped onto two lines. */}
+              {when === 'later' && (
+                <div className="flex flex-wrap items-center gap-2 pl-[6.75rem]">
                   <input
                     type="datetime-local"
+                    data-testid="post-datetime"
+                    aria-label="Publish date and time"
+                    aria-invalid={inPast}
                     value={runAt}
+                    min={toLocalInput(new Date())}
                     onChange={(e) => setRunAt(e.target.value)}
                     onKeyDown={(e) => e.stopPropagation()}
-                    className="rounded-md border border-white/10 bg-black/30 px-2 py-1 text-xs text-white outline-none focus:border-blue-500"
+                    className={cx(input, inPast && 'border-red-500/60')}
                   />
-                )}
-              </Row>
+                  {(inPast || !runAt) && (
+                    <span className={cx('text-[11px]', inPast ? 'text-red-300' : 'text-zinc-500')} data-testid="post-when-hint">
+                      {inPast ? 'That time has already passed. Pick a later one.' : 'Pick the date and time to publish.'}
+                    </span>
+                  )}
+                </div>
+              )}
+
               {stage && (
-                <div>
+                <div data-testid="post-progress">
                   <div className="mb-1 flex justify-between text-[11px] text-zinc-400">
                     <span>{stage.label}</span>
                     {stage.p !== undefined && <span>{Math.round(stage.p * 100)}%</span>}
@@ -345,48 +619,75 @@ function PostPanel({ result }: { result: ExportResult }) {
                   </div>
                 </div>
               )}
-              {error && <p className="rounded-md border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-200">{error}</p>}
+              {error && (
+                <p className="rounded-md border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-200" data-testid="post-error">
+                  {error}
+                </p>
+              )}
               {planned && !outcome && (
-                <div className="rounded-md border border-white/10 bg-black/30 px-3 py-2 text-[11px] leading-5 text-zinc-300">
-                  <p className="font-semibold text-zinc-100">Ready to {scheduleIso ? 'schedule' : 'publish'}</p>
+                <div className="rounded-md border border-white/10 bg-black/30 px-3 py-2 text-[11px] leading-5 text-zinc-300" data-testid="post-plan">
+                  <p className="font-semibold text-zinc-100">Ready to {scheduleIso ? 'schedule' : 'publish'} · nothing has been sent yet</p>
                   {planned.results.map((g, i) => (
                     <p key={i}>
-                      {g.type === 'post' ? 'Post' : g.type === 'reel' ? 'Reel' : 'Story'} → {groupLine(g)}
+                      {typeName(g.type)} → {groupLine(g)}
                     </p>
                   ))}
                   {planned.skipped.map((s, i) => (
                     <p key={`s${i}`} className="text-amber-300">
-                      Skipping {PLATFORM_LABELS[s.platform] ?? s.platform} · {s.name}: {s.reason}
+                      Skipping {label(s.platform)} · {s.name}: {s.reason}
                     </p>
                   ))}
                 </div>
               )}
               {outcome && (
-                <div className={cx('rounded-md border px-3 py-2 text-[11px] leading-5', outcome.ok ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-100' : 'border-red-500/30 bg-red-500/10 text-red-100')}>
-                  <p className="font-semibold">{outcome.ok ? (scheduleIso ? 'Scheduled' : 'Published') : 'Not posted'}</p>
+                <div className={cx('rounded-md border px-3 py-2 text-[11px] leading-5', outcome.ok ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-100' : 'border-red-500/30 bg-red-500/10 text-red-100')} data-testid="post-outcome">
+                  <p className="font-semibold">{outcome.ok ? (scheduleIso ? 'Scheduled' : 'Sent to RocStarr Connect') : 'Not posted'}</p>
                   {outcome.results.map((g, i) => (
                     <p key={i}>
-                      {groupLine(g)}: {g.ok ? 'ok' : g.error}
+                      {groupLine(g)}: {g.ok ? 'accepted' : g.error}
                     </p>
                   ))}
-                  {outcome.ok && <p className="text-zinc-300">Track it in the Social Planner queue.</p>}
+                  {outcome.ok && <p className="text-zinc-300">Each network confirms on its own. Check the result in RocStarr Connect (Marketing → Social Planner).</p>}
                 </div>
               )}
+
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <p className="text-[10px] leading-4 text-zinc-500">
-                  Accounts are connected once in RocStarr Connect (Marketing → Social Planner → Settings → Add account) and stay signed in.{' '}
-                  <button type="button" className="text-blue-300 hover:underline" onClick={load}>
+                <p className="min-w-[12rem] flex-1 text-[10px] leading-4 text-zinc-500">
+                  More accounts: sign in to each one once in RocStarr Connect (Marketing → Social Planner → Settings → Add account). They stay signed in.{' '}
+                  <button type="button" data-testid="post-refresh" className="text-blue-300 hover:underline" onClick={load}>
                     Refresh
                   </button>
                 </p>
-                <div className="flex gap-2">
-                  <Button variant="outline" onClick={() => void preview()} disabled={!canPreview}>
-                    Preview
-                  </Button>
-                  <Button variant="primary" onClick={() => void send()} disabled={!planned || !!stage} title={planned ? undefined : 'Preview first'}>
-                    <Send size={13} /> {scheduleIso ? 'Schedule' : 'Post now'}
-                  </Button>
-                </div>
+                {confirmPost && planned ? (
+                  <div ref={confirmBar} className="scroll-mb-20 flex flex-wrap items-center gap-2 rounded-md border border-amber-400/40 bg-amber-500/10 px-2 py-1.5" data-testid="post-confirm">
+                    <span className="text-[11px] text-amber-100">
+                      {whenText} to {plannedCount} account{plannedCount === 1 ? '' : 's'}?
+                    </span>
+                    <span data-testid="post-confirm-yes" className="inline-flex">
+                      <Button variant="primary" onClick={() => void send()}>
+                        <Send size={13} /> Yes, {scheduleIso ? 'schedule' : 'post'} it
+                      </Button>
+                    </span>
+                    <span data-testid="post-confirm-cancel" className="inline-flex">
+                      <Button variant="ghost" onClick={() => setConfirmPost(false)}>
+                        Cancel
+                      </Button>
+                    </span>
+                  </div>
+                ) : (
+                  <div className="flex gap-2">
+                    <span data-testid="post-preview" className="inline-flex">
+                      <Button variant="outline" onClick={() => void preview()} disabled={!canPreview} title={canPreview ? 'Check the plan. Nothing is posted.' : !selected.length ? 'Tick at least one account' : !caption.trim() ? 'Write a caption' : undefined}>
+                        Preview
+                      </Button>
+                    </span>
+                    <span data-testid="post-send" className="inline-flex">
+                      <Button variant="primary" onClick={() => setConfirmPost(true)} disabled={!planned || !!stage} title={planned ? undefined : 'Preview first'}>
+                        <Send size={13} /> {scheduleIso ? 'Schedule' : 'Post now'}
+                      </Button>
+                    </span>
+                  </div>
+                )}
               </div>
             </>
           )}
@@ -578,7 +879,7 @@ function ExportDialogBody() {
         )}
         {error && <p className="rounded-md border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-200">{error}</p>}
         {result && (
-          <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2">
+          <div data-testid="export-result" className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2">
             <p className="text-xs font-semibold text-emerald-200">Export complete</p>
             <p className="text-[11px] text-zinc-300">
               {result.filename} · {(result.blob.size / 1024 / 1024).toFixed(1)} MB · {result.description} · {result.seconds.toFixed(1)}s
@@ -590,7 +891,7 @@ function ExportDialogBody() {
           </div>
         )}
       </div>
-      <div className="flex justify-end gap-2 border-t border-white/[0.06] px-4 py-3">
+      <div data-testid="export-footer" className="sticky bottom-0 flex justify-end gap-2 border-t border-white/[0.06] bg-[#171a21] px-4 py-3">
         {busy ? (
           <Button variant="outline" onClick={() => controller.current?.abort()}>
             Cancel export

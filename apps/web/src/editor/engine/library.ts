@@ -6,7 +6,7 @@
 import type { LibraryItem, LibraryJob, LibraryStatus, TrashInfo } from '../../../server/library/service'
 
 export type { LibraryItem, LibraryJob, LibraryStatus, TrashInfo }
-export { formatBytes } from '../../../server/library/util'
+export { formatBytes, parseYouTubeUrl } from '../../../server/library/util'
 
 const BASE = '/library'
 

@@ -10,7 +10,8 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import path from 'node:path'
 import type { Plugin } from 'vite'
 import { Library } from './service'
-import { postVideo, socialStatus, uploadForPost, type PostRequest } from './social'
+import { deleteGroup, listGroups, postVideo, saveGroup, socialStatus, uploadForPost, type PostRequest } from './social'
+import { voiceEngines, voiceSpeak, type SpeakRequest } from './voice'
 
 const ID = /^[A-Za-z0-9_-]{11}$/
 const MAX_BODY = 64 * 1024
@@ -93,6 +94,45 @@ export function libraryServer(): Plugin {
 
     // Posting goes through the Social Planner → RocStarr Connect; see social.ts.
     if (route === '/social/status' && method === 'GET') return sendJson(res, 200, await socialStatus())
+    // "Change voice": the Social Planner makes the voices (voice.ts); one WAV comes back.
+    if (route === '/voice/engines' && method === 'GET') {
+      try {
+        return sendJson(res, 200, await voiceEngines())
+      } catch (err) {
+        return sendJson(res, (err as { status?: number }).status ?? 502, { error: (err as Error).message })
+      }
+    }
+    if (route === '/voice/speak' && method === 'POST') {
+      const body = (await readJson(req)) as unknown as SpeakRequest
+      try {
+        const out = await voiceSpeak({ engine: String(body.engine ?? ''), voice: String(body.voice ?? ''), text: String(body.text ?? ''), speed: Number(body.speed) || 1 })
+        res.statusCode = 200
+        res.setHeader('Content-Type', 'audio/wav')
+        res.setHeader('Content-Length', out.wav.length)
+        res.setHeader('X-Audio-Seconds', String(out.seconds))
+        res.setHeader('X-Voice-Speed', String(out.speed))
+        res.setHeader('Cache-Control', 'no-store')
+        return res.end(out.wav)
+      } catch (err) {
+        return sendJson(res, (err as { status?: number }).status ?? 502, { error: (err as Error).message })
+      }
+    }
+    // Saved account groups live in the Social Planner, so the CLI and the editor share them.
+    if (route === '/social/groups') {
+      try {
+        if (method === 'GET') return sendJson(res, 200, await listGroups())
+        if (method === 'POST') {
+          const body = await readJson(req)
+          return sendJson(res, 200, await saveGroup(String(body.name ?? ''), Array.isArray(body.accountIds) ? body.accountIds.map(String) : []))
+        }
+        if (method === 'DELETE') {
+          await deleteGroup(url.searchParams.get('name') ?? '')
+          return sendJson(res, 200, { ok: true })
+        }
+      } catch (err) {
+        return sendJson(res, 400, { error: (err as Error).message })
+      }
+    }
     if (route === '/social/upload' && method === 'POST') return sendJson(res, 200, await uploadForPost(req, url.searchParams.get('ext') ?? 'mp4'))
     if (route === '/social/post' && method === 'POST') {
       const body = (await readJson(req)) as unknown as PostRequest

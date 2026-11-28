@@ -75,6 +75,35 @@ export async function uploadForPost(req: IncomingMessage, ext: string): Promise<
   return { id: data.id, bytes: data.bytes ?? 0 }
 }
 
+/** A saved, named set of connected accounts. Kept by the Social Planner on this PC (lib/account-groups.js). */
+export interface AccountGroup {
+  name: string
+  accountIds: string[]
+  /** Snapshot taken when the group was saved, so it reads sensibly offline. */
+  accounts: SocialAccount[]
+  updatedAt: string
+}
+
+const JSON_HEADERS = { 'Content-Type': 'application/json' }
+
+export async function listGroups(): Promise<AccountGroup[]> {
+  const r = await planner('/api/social/groups')
+  return (r.data as { groups?: AccountGroup[] } | null)?.groups ?? []
+}
+
+export async function saveGroup(name: string, accountIds: string[]): Promise<AccountGroup> {
+  const r = await planner('/api/social/groups', { method: 'POST', headers: JSON_HEADERS, body: JSON.stringify({ name, accountIds }) })
+  const data = (r.data ?? {}) as { ok?: boolean; group?: AccountGroup; error?: string }
+  if (!data.ok || !data.group) throw new Error(data.error ?? `The group was not saved (${r.status}).`)
+  return data.group
+}
+
+export async function deleteGroup(name: string): Promise<void> {
+  const r = await planner('/api/social/groups', { method: 'DELETE', headers: JSON_HEADERS, body: JSON.stringify({ name }) })
+  const data = (r.data ?? {}) as { ok?: boolean; error?: string }
+  if (!data.ok) throw new Error(data.error ?? `The group was not deleted (${r.status}).`)
+}
+
 export async function postVideo(body: PostRequest): Promise<PostResult> {
   const r = await planner('/api/social/video-post', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
   const data = (r.data ?? {}) as Partial<PostResult>

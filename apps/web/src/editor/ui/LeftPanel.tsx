@@ -17,6 +17,7 @@ import {
   libraryAudioUrl,
   listJobs,
   listLibrary,
+  parseYouTubeUrl,
   revealLibraryFolder,
   startYouTubeJob,
   updateYtDlp,
@@ -445,6 +446,8 @@ function YouTubeSection() {
   const [busy, setBusy] = useState(false)
   const [updating, setUpdating] = useState(false)
   const [playing, setPlaying] = useState<string | null>(null)
+  /** What is waiting for a second click before it is deleted: a library item id, or 'trash'. */
+  const [confirming, setConfirming] = useState<string | null>(null)
   const audio = useRef<HTMLAudioElement | null>(null)
 
   const refresh = async () => {
@@ -480,9 +483,13 @@ function YouTubeSection() {
     return () => window.clearInterval(id)
   }, [active])
 
+  const text = url.trim()
+  // Checked as it is typed, so a wrong link is caught before anything is sent.
+  const linkOk = !text || !!parseYouTubeUrl(text)
+  const ready = !!status?.ytdlp && !!status?.ffmpeg
+
   const submit = async () => {
-    const text = url.trim()
-    if (!text) return
+    if (!text || !linkOk || !ready || busy) return
     setBusy(true)
     setError(null)
     setNotice(null)
@@ -512,7 +519,7 @@ function YouTubeSection() {
   }
 
   const remove = async (item: LibraryItem) => {
-    if (!window.confirm(`Delete "${item.title}" from the audio library?\nProjects that already use it keep their own copy.`)) return
+    setConfirming(null)
     if (playing === item.id) preview(item)
     try {
       await deleteLibraryItem(item.id)
@@ -523,9 +530,7 @@ function YouTubeSection() {
   }
 
   const clearTrash = async () => {
-    if (!trash?.files.length) return
-    const n = trash.files.length
-    if (!window.confirm(`Permanently delete ${n} video file${n > 1 ? 's' : ''} (${formatBytes(trash.total)}) from "To Be Deleted"?`)) return
+    setConfirming(null)
     try {
       await emptyTrash()
       await refresh()
@@ -550,49 +555,79 @@ function YouTubeSection() {
   }
 
   const shown = jobs.filter((j) => j.status !== 'done' && j.status !== 'cancelled')
-  const ready = !!status?.ytdlp && !!status?.ffmpeg
+  const trashCount = trash?.files.length ?? 0
+  const footLink = 'inline-flex items-center gap-1 rounded px-1 py-0.5 hover:bg-white/5 hover:text-zinc-200'
 
   return (
-    <Section title="YouTube audio">
+    <Section title="YouTube audio" right={items.length ? <span className="text-[10px] text-zinc-500">{items.length} saved</span> : undefined}>
       {status === undefined ? (
-        <p className="text-[11px] text-zinc-500">Checking the library server…</p>
+        <p className="flex items-center gap-1.5 text-[11px] text-zinc-500">
+          <Loader2 size={12} className="animate-spin" /> Checking the library server…
+        </p>
       ) : status === null ? (
         <p className="text-[11px] leading-5 text-zinc-400">YouTube import runs on the computer that hosts the editor, and that server is not reachable from here.</p>
       ) : (
         <>
-          <p className="text-[11px] leading-5 text-zinc-400">Paste a YouTube link. The audio is saved to the library below for every project; the video it came from goes to the “To Be Deleted” folder. Only use audio you have the rights to.</p>
+          <p className="text-[11px] leading-5 text-zinc-400">Paste a YouTube link. The audio is saved below for every project; the video it came from goes to the “To Be Deleted” folder. Only use audio you have the rights to.</p>
           {!status.ytdlp && (
-            <p className="text-[11px] leading-5 text-amber-300">
-              yt-dlp is not installed. In PowerShell: <code className="rounded bg-black/40 px-1">python -m pip install -U yt-dlp</code>, then reload.
-            </p>
+            <div className="flex flex-wrap items-center gap-2 rounded-md border border-amber-400/30 bg-amber-500/10 px-2 py-1.5 text-[11px] leading-5 text-amber-200" data-testid="yt-missing">
+              <span className="min-w-0 flex-1">yt-dlp, the downloader this needs, was not found on this computer.</span>
+              <span data-testid="yt-install" className="inline-flex">
+                <Button variant="outline" onClick={() => void update()} disabled={updating} title="Installs yt-dlp with pip (python -m pip install -U yt-dlp)">
+                  {updating ? <Loader2 size={12} className="animate-spin" /> : <Download size={12} />} {updating ? 'Installing…' : 'Install it'}
+                </Button>
+              </span>
+            </div>
           )}
           {!status.ffmpeg && (
             <p className="text-[11px] leading-5 text-amber-300">
               ffmpeg is not installed. In PowerShell: <code className="rounded bg-black/40 px-1">winget install Gyan.FFmpeg</code>, then reload.
             </p>
           )}
-          <div className="flex gap-1">
-            <input
-              value={url}
-              onChange={(e) => setUrl(e.target.value)}
-              onKeyDown={(e) => {
-                e.stopPropagation()
-                if (e.key === 'Enter') void submit()
-              }}
-              placeholder="https://www.youtube.com/watch?v=…"
-              aria-label="YouTube link"
-              className="min-w-0 flex-1 rounded-md border border-white/10 bg-black/30 px-2 py-1.5 text-xs text-white outline-none placeholder:text-zinc-600 focus:border-blue-500"
-            />
-            <Button variant="primary" onClick={() => void submit()} disabled={busy || !url.trim() || !ready}>
-              <Download size={13} /> Get audio
-            </Button>
+          <div>
+            <div className="flex gap-1">
+              <input
+                value={url}
+                onChange={(e) => setUrl(e.target.value)}
+                onKeyDown={(e) => {
+                  e.stopPropagation()
+                  if (e.key === 'Enter') void submit()
+                }}
+                placeholder="https://www.youtube.com/watch?v=…"
+                aria-label="YouTube link"
+                aria-invalid={!linkOk}
+                data-testid="yt-url"
+                className={cx(
+                  'min-w-0 flex-1 rounded-md border bg-black/30 px-2 py-1.5 text-xs text-white outline-none placeholder:text-zinc-600',
+                  linkOk ? 'border-white/10 focus:border-blue-500' : 'border-red-500/60 focus:border-red-400',
+                )}
+              />
+              <span data-testid="yt-submit" className="inline-flex">
+                <Button variant="primary" onClick={() => void submit()} disabled={busy || !text || !linkOk || !ready}>
+                  {busy ? <Loader2 size={13} className="animate-spin" /> : <Download size={13} />} Get audio
+                </Button>
+              </span>
+            </div>
+            {!linkOk && (
+              <p className="mt-1 text-[11px] text-red-300" data-testid="yt-link-hint">
+                That is not a YouTube video link. Paste the link to one video (watch, Shorts or youtu.be).
+              </p>
+            )}
           </div>
-          {error && <p className="text-[11px] text-red-300">{error}</p>}
-          {notice && <p className="text-[11px] text-emerald-300">{notice}</p>}
+          {error && (
+            <p className="rounded-md border border-red-500/30 bg-red-500/10 px-2 py-1.5 text-[11px] text-red-200" data-testid="yt-error">
+              {error}
+            </p>
+          )}
+          {notice && (
+            <p className="text-[11px] text-emerald-300" data-testid="yt-notice">
+              {notice}
+            </p>
+          )}
           {shown.length > 0 && (
             <div className="space-y-1">
               {shown.map((j) => (
-                <div key={j.id} className="rounded-md border border-white/10 bg-black/30 px-2 py-1.5">
+                <div key={j.id} className="rounded-md border border-white/10 bg-black/30 px-2 py-1.5" data-testid="yt-job" data-status={j.status}>
                   <div className="flex items-center gap-2">
                     {isJobActive(j) ? <Loader2 size={12} className="shrink-0 animate-spin text-blue-300" /> : <X size={12} className="shrink-0 text-red-300" />}
                     <p className="min-w-0 flex-1 truncate text-xs text-zinc-100" title={j.title ?? j.url}>
@@ -603,7 +638,7 @@ function YouTubeSection() {
                       title={isJobActive(j) ? 'Cancel' : 'Dismiss'}
                       aria-label={isJobActive(j) ? 'Cancel' : 'Dismiss'}
                       onClick={() => void dismissJob(j.id).then(refresh)}
-                      className="rounded p-1 text-zinc-500 hover:text-red-300"
+                      className="rounded p-1 text-zinc-500 hover:bg-white/10 hover:text-red-300"
                     >
                       <X size={12} />
                     </button>
@@ -616,7 +651,7 @@ function YouTubeSection() {
                       <p className="mt-0.5 text-[10px] text-zinc-500">{j.status === 'downloading' ? `${j.message ?? 'Downloading…'} ${Math.round(j.progress * 100)}%` : (j.message ?? j.status)}</p>
                     </>
                   ) : (
-                    <p className="mt-0.5 text-[10px] text-red-300">{j.message ?? 'Failed'}</p>
+                    <p className="mt-0.5 text-[10px] leading-4 text-red-300">{j.message ?? 'Failed'}</p>
                   )}
                 </div>
               ))}
@@ -625,51 +660,92 @@ function YouTubeSection() {
           {items.length === 0 ? (
             shown.length === 0 && <Empty>Audio you pull from YouTube appears here, in every project.</Empty>
           ) : (
-            <div className="space-y-1">
+            <div className="space-y-1" data-testid="yt-library">
               {items.map((item) => (
                 <div
                   key={item.id}
-                  draggable
+                  draggable={confirming !== item.id}
                   onDragStart={(e) => setDrag(e, DRAG_TYPES.library, item.id)}
-                  className="group flex items-center gap-2 rounded-md border border-white/10 bg-black/30 px-2 py-1.5"
+                  data-testid="yt-item"
+                  data-id={item.id}
+                  className={cx('group flex items-center gap-2 rounded-md border px-2 py-1.5', confirming === item.id ? 'border-red-500/40 bg-red-500/10' : 'cursor-grab border-white/10 bg-black/30 hover:border-white/20')}
                   title={`${item.title}\nDrag onto the timeline, or press + to add at the playhead`}
                 >
-                  <button type="button" onClick={() => preview(item)} title="Preview" aria-label="Preview" className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-white/10 text-zinc-100 hover:bg-white/20">
+                  <button
+                    type="button"
+                    onClick={() => preview(item)}
+                    title={playing === item.id ? 'Stop' : 'Preview'}
+                    aria-label={playing === item.id ? 'Stop' : 'Preview'}
+                    data-testid="yt-item-preview"
+                    className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-white/10 text-zinc-100 hover:bg-white/20"
+                  >
                     {playing === item.id ? <Pause size={11} /> : <Play size={11} />}
                   </button>
                   {item.thumbnail ? <img src={item.thumbnail} alt="" draggable={false} className="h-7 w-12 shrink-0 rounded object-cover" /> : <Music size={14} className="shrink-0 text-red-300" />}
                   <div className="min-w-0 flex-1">
-                    <p className="truncate text-xs text-zinc-100">{item.title}</p>
+                    <p className="line-clamp-2 text-xs leading-4 text-zinc-100">{item.title}</p>
                     <p className="truncate text-[10px] text-zinc-500">
                       {formatDuration(item.duration)}
                       {item.uploader ? ` · ${item.uploader}` : ''} · {formatBytes(item.size)}
                     </p>
                   </div>
-                  <button type="button" title="Add at playhead" aria-label="Add at playhead" onClick={() => void addLibraryAudio(item.id)} className="rounded p-1 text-zinc-300 hover:bg-white/10">
-                    <Plus size={14} />
-                  </button>
-                  <button type="button" title="Delete from library" aria-label="Delete from library" onClick={() => void remove(item)} className="rounded p-1 text-zinc-500 opacity-0 hover:text-red-300 group-hover:opacity-100">
-                    <Trash2 size={12} />
-                  </button>
+                  {confirming === item.id ? (
+                    <div className="flex shrink-0 items-center gap-1 text-[10px]">
+                      <span className="text-red-100">Delete?</span>
+                      <button type="button" data-testid="yt-item-delete-yes" onClick={() => void remove(item)} className="rounded bg-red-500/30 px-1.5 py-0.5 font-semibold text-red-50 hover:bg-red-500/50">
+                        Yes
+                      </button>
+                      <button type="button" onClick={() => setConfirming(null)} className="rounded px-1.5 py-0.5 text-zinc-200 hover:bg-white/10">
+                        No
+                      </button>
+                    </div>
+                  ) : (
+                    <>
+                      <button type="button" title="Add at playhead" aria-label="Add at playhead" data-testid="yt-item-add" onClick={() => void addLibraryAudio(item.id)} className="rounded p-1 text-zinc-300 hover:bg-white/10 hover:text-white">
+                        <Plus size={14} />
+                      </button>
+                      <button
+                        type="button"
+                        title="Delete from library"
+                        aria-label="Delete from library"
+                        data-testid="yt-item-delete"
+                        onClick={() => setConfirming(item.id)}
+                        className="rounded p-1 text-zinc-500 opacity-60 hover:bg-white/10 hover:text-red-300 group-hover:opacity-100"
+                      >
+                        <Trash2 size={12} />
+                      </button>
+                    </>
+                  )}
                 </div>
               ))}
             </div>
           )}
-          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[10px] text-zinc-500">
-            <button type="button" className="inline-flex items-center gap-1 hover:text-zinc-300" onClick={() => void revealLibraryFolder('audio')}>
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[10px] text-zinc-500">
+            <button type="button" className={footLink} onClick={() => void revealLibraryFolder('audio')} title="Open the audio folder in Explorer">
               <FolderOpen size={11} /> Audio folder
             </button>
-            <button type="button" className="inline-flex items-center gap-1 hover:text-zinc-300" onClick={() => void revealLibraryFolder('trash')}>
-              <FolderOpen size={11} /> To Be Deleted{trash?.files.length ? ` (${trash.files.length} · ${formatBytes(trash.total)})` : ' (empty)'}
+            <button type="button" className={footLink} data-testid="yt-trash" onClick={() => void revealLibraryFolder('trash')} title="Open the To Be Deleted folder in Explorer">
+              <FolderOpen size={11} /> To Be Deleted{trashCount ? ` (${trashCount} · ${formatBytes(trash?.total ?? 0)})` : ' (empty)'}
             </button>
-            {trash?.files.length ? (
-              <button type="button" className="text-red-300 hover:underline" onClick={() => void clearTrash()}>
-                Empty it
-              </button>
-            ) : null}
+            {trashCount > 0 &&
+              (confirming === 'trash' ? (
+                <span className="inline-flex items-center gap-1 rounded border border-red-500/40 bg-red-500/10 px-1.5 py-0.5 text-red-100">
+                  Delete {trashCount} video{trashCount > 1 ? 's' : ''} for good?
+                  <button type="button" data-testid="yt-trash-empty-yes" onClick={() => void clearTrash()} className="rounded bg-red-500/30 px-1.5 font-semibold text-red-50 hover:bg-red-500/50">
+                    Yes
+                  </button>
+                  <button type="button" onClick={() => setConfirming(null)} className="rounded px-1.5 text-zinc-200 hover:bg-white/10">
+                    No
+                  </button>
+                </span>
+              ) : (
+                <button type="button" data-testid="yt-trash-empty" className="rounded px-1 py-0.5 text-red-300 hover:bg-red-500/10" onClick={() => setConfirming('trash')}>
+                  Empty it
+                </button>
+              ))}
             {status.ytdlp && (
-              <button type="button" className="inline-flex items-center gap-1 hover:text-zinc-300 disabled:opacity-50" onClick={() => void update()} disabled={updating} title="Update yt-dlp — do this when YouTube downloads start failing">
-                <RefreshCw size={11} className={updating ? 'animate-spin' : ''} /> yt-dlp {status.ytdlp.version}
+              <button type="button" className={cx(footLink, 'disabled:opacity-50')} data-testid="yt-update" onClick={() => void update()} disabled={updating} title="Update yt-dlp — do this when YouTube downloads start failing">
+                <RefreshCw size={11} className={updating ? 'animate-spin' : ''} /> {updating ? 'Updating yt-dlp…' : `yt-dlp ${status.ytdlp.version}`}
               </button>
             )}
           </div>
