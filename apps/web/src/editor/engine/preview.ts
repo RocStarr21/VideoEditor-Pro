@@ -6,7 +6,7 @@
 import { gainAt } from '../model/animation'
 import { clipEnd, isMediaClip, sourceTimeAt } from '../model/timeline'
 import type { Asset, MediaClip, Project, VoiceEffect } from '../model/types'
-import { Compositor, visualSpan, type Frame, type FrameSource } from './compositor'
+import { Compositor, trackItemAt, visualSpan, type Frame, type FrameSource } from './compositor'
 import type { Lut3D } from './lut'
 
 /** Elements are created this far ahead of a clip and kept this long after it. */
@@ -14,6 +14,13 @@ const PREROLL = 2
 const KEEP_AFTER = 8
 /** Re-seek a playing element when it drifts further than this from the clock. */
 const DRIFT_TOLERANCE = 0.2
+/**
+ * A waiting element this close to the clock is already on the right frame. It is
+ * left alone: a seek would throw that frame away and leave nothing to draw.
+ */
+const PARKED_TOLERANCE = 0.06
+/** Longest the last picture stays up (ms) while a clip's frame is still being decoded. */
+const HOLD_LIMIT = 1500
 /** Media elements play reliably between these rates; beyond them we seek frame by frame. */
 const MIN_ELEMENT_RATE = 0.0625
 const MAX_ELEMENT_RATE = 16
@@ -39,6 +46,20 @@ export interface PreviewHost {
   onEnded(): void
 }
 
+/** The video clips whose frames are on screen at `t` (both sides of a transition). */
+export function videoClipsAt(project: Project, t: number): MediaClip[] {
+  const out: MediaClip[] = []
+  for (const track of project.tracks) {
+    if (track.kind !== 'video' || track.hidden) continue
+    const item = trackItemAt(project, track, t)
+    if (!item) continue
+    for (const clip of item.kind === 'single' ? [item.clip] : [item.from, item.to]) {
+      if (isMediaClip(clip) && clip.type === 'video') out.push(clip)
+    }
+  }
+  return out
+}
+
 export class PreviewEngine implements FrameSource {
   private compositor = new Compositor()
   private canvas: HTMLCanvasElement | null = null
@@ -49,6 +70,8 @@ export class PreviewEngine implements FrameSource {
   private master: GainNode | null = null
   private raf = 0
   private renderQueued = false
+  /** When the picture started being held for a frame that is not decoded yet. */
+  private holdSince: number | null = null
   private playing = false
   private clockStartWall = 0
   private clockStartT = 0
@@ -198,7 +221,27 @@ export class PreviewEngine implements FrameSource {
   private renderNow(t = this.time) {
     const canvas = this.canvas
     if (!canvas) return
+    // A clip that is still seeking has no picture. Drawing without it would flash the
+    // canvas background at every cut, so the last picture stays up until it arrives.
+    if (this.frameMissing(t)) {
+      const now = performance.now()
+      if (this.holdSince === null) {
+        this.holdSince = now
+        if (!this.playing) setTimeout(() => this.requestRender(), HOLD_LIMIT + 50)
+      }
+      if (now - this.holdSince < HOLD_LIMIT) return
+    } else {
+      this.holdSince = null
+    }
     this.compositor.render(canvas, this.host.getProject(), t, this)
+  }
+
+  /** True while a clip that should be on screen at `t` is loading or seeking. */
+  private frameMissing(t: number) {
+    return videoClipsAt(this.host.getProject(), t).some((clip) => {
+      const el = this.media.get(clip.id)?.el
+      return el instanceof HTMLVideoElement && !el.error && el.readyState < 2
+    })
   }
 
   /** Renders the frame at `t` into an arbitrary canvas (used for freeze frame and PNG export of the current frame). */
@@ -234,7 +277,8 @@ export class PreviewEngine implements FrameSource {
       const m = this.getMedia(clip, url)
       const visualActive = t >= span.start && t < span.end
       const audible = t >= clip.start && t < clipEnd(clip)
-      const desired = Math.min(Math.max(0, sourceTimeAt(clip, t)), Math.max(0, asset.duration - 0.02))
+      const source = sourceTimeAt(clip, t)
+      const desired = Math.min(Math.max(0, source), Math.max(0, asset.duration - 0.02))
 
       // Hiding a track only hides visuals (CapCut's eye icon); the speaker icon mutes.
       const gain = track?.muted ? 0 : audible ? gainAt(clip, t) : 0
@@ -243,24 +287,31 @@ export class PreviewEngine implements FrameSource {
       if (visualActive || audible) {
         const rate = clip.speed
         const elementRate = rate >= MIN_ELEMENT_RATE && rate <= MAX_ELEMENT_RATE
-        if (playing && elementRate && t >= clip.start && t < clipEnd(clip)) {
+        // A transition shows a clip past its own ends. It keeps running there while the
+        // source has footage; past the source's ends it stays on the nearest frame.
+        if (playing && elementRate && source >= 0 && source <= asset.duration) {
           if (m.el.playbackRate !== rate) m.el.playbackRate = rate
           m.el.preservesPitch = clip.preservePitch
           if (m.el.paused) {
-            this.seekElement(m, desired)
-            void m.el.play().catch(() => undefined)
+            const parked = Math.abs(m.el.currentTime - desired) <= PARKED_TOLERANCE
+            if (!parked) this.seekElement(m, desired)
+            // play() on an ended element would start the file over from its beginning.
+            if (!(parked && m.el.ended)) void m.el.play().catch(() => undefined)
           } else if (Math.abs(m.el.currentTime - desired) > DRIFT_TOLERANCE * Math.max(1, rate)) {
             this.seekElement(m, desired)
           }
         } else {
-          // Paused, out-of-range speed, or inside a transition overlap: show the exact frame.
+          // Paused, out-of-range speed, or past the end of the source: show the exact frame.
           if (!m.el.paused) m.el.pause()
-          if (forceSeek || Math.abs(m.el.currentTime - desired) > 1 / 120) this.seekElement(m, desired)
+          const tolerance = playing && elementRate ? PARKED_TOLERANCE : 1 / 120
+          if (forceSeek || Math.abs(m.el.currentTime - desired) > tolerance) this.seekElement(m, desired)
         }
       } else {
         if (!m.el.paused) m.el.pause()
-        // Pre-roll: park upcoming clips on their first frame so playback starts clean.
-        if (t < span.start && Math.abs(m.el.currentTime - clip.sourceIn) > 0.05) this.seekElement(m, Math.max(0, clip.sourceIn))
+        // Pre-roll: park upcoming clips on the first frame they will show (a transition
+        // starts before the cut) so playback starts clean.
+        const first = Math.min(Math.max(0, sourceTimeAt(clip, span.start)), Math.max(0, asset.duration - 0.02))
+        if (t < span.start && Math.abs(m.el.currentTime - first) > 0.02) this.seekElement(m, first)
       }
     }
 
@@ -310,6 +361,8 @@ export class PreviewEngine implements FrameSource {
     }
     el.addEventListener('seeked', () => {
       if (media.pendingSeek !== null) {
+        // Show the frame that just arrived before seeking on, so a long scrub keeps moving.
+        this.renderNow(this.playing ? this.time : this.heldTime(this.time))
         const next = media.pendingSeek
         media.pendingSeek = null
         el.currentTime = next
@@ -317,6 +370,7 @@ export class PreviewEngine implements FrameSource {
       this.requestRender()
     })
     el.addEventListener('loadeddata', () => this.requestRender())
+    el.addEventListener('error', () => this.requestRender())
     this.media.set(clip.id, media)
     return media
   }
